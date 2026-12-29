@@ -69,4 +69,10 @@ pub service Sqlite {
     /// when the checked-out writer holds a raw `BEGIN`), `sql.Error.Busy` if another task holds the
     /// writer past `busy_ms`, and `sql.Error.Internal` above 128 MiB (134,217,728 bytes).
     fn export_bytes() -> Vec<u8> fails { sql.Error }
+
+    /// Restore a standalone image into the currently composed database. The default implementation
+    /// reports `sql.Error.Usage`; file-backed `Open` provides the native connection-replacing path.
+    fn restore_bytes(image: Vec<u8>) fails { sql.Error } {
+        fail .Usage
+    }
 }

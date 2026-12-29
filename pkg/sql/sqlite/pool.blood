@@ -1207,6 +1207,51 @@ priv fn pool_export_bytes(pool: Pool) -> Vec<u8> needs { std.sys.Fs } fails { sq
     finish_conn_non_tx(pool, move conn, move res, false)?
 }
 
+/// Restore an image through the sole writer lease. Readers are rejected instead of being left
+/// attached to stale WAL snapshots; the connection and its prepared-statement cache are replaced.
+priv fn pool_restore_bytes(pool: Pool, image: [u8]) -> () needs { std.sys.Fs } fails { sql.Error } {
+    if pool.in_memory { fail .Usage }
+    if is_poisoned(pool) { fail sql.Error.Transaction }
+    if active_tx_caller(pool) is .Some { fail sql.Error.Transaction }
+    if pool_reader_count(pool) != 0u64 { fail sql.Error.Busy }
+    let conn = acquire_writer(pool)?
+    if pool_reader_count(pool) != 0u64 {
+        return_writer(pool, move conn);
+        fail sql.Error.Busy
+    }
+    let restored: Result<Conn, sql.Error> = match (try conn_restore(move conn, image)) {
+        .Ok(next) => .Ok(move next),
+        .Err(e) => .Err(map_bs_error(e)),
+    };
+    match move restored {
+        .Ok(next) => {
+            conn_close(move next);
+            let reopened = match (try open_and_configure_writer_until(
+                pool.path,
+                pool.busy_ms,
+                open_deadline_ns(pool.busy_ms),
+                pool.stmt_cache_cap,
+                pool.trusted,
+                pool.scratch,
+                .On,
+            )) {
+                .Ok(value) => value,
+                .Err(_) => {
+                    mark_poisoned(pool);
+                    fail sql.Error.Connection
+                },
+            };
+            let (fresh, _) = move reopened;
+            return_writer(pool, move fresh);
+            ()
+        },
+        .Err(e) => {
+            replace_or_poison_writer(pool, .On);
+            fail e
+        },
+    }
+}
+
 @derive(Copy, Eq)
 priv enum BatchTxMode { Any, RequireActive }
 

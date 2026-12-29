@@ -85,6 +85,16 @@ priv fn conn_close(move conn: Conn) needs { std.sys.Fs } {
     bsqlite.Database.close(move db)
 }
 
+/// Replace a connection's database after closing all cached statements. The caller retains the
+/// existing writer lease and receives a fresh connection with the same cache configuration.
+priv fn conn_restore(move conn: Conn, image: [u8]) -> Conn needs { std.sys.Fs } fails { bsqlite.Error } {
+    let Conn { db, cache } = move conn;
+    let cap = cache.cap;
+    stmt_cache_close(move cache, mut db);
+    let restored = bsqlite.Database.restore_bytes(move db, image)?;
+    conn_new(move restored, cap)
+}
+
 priv fn cancel_stmt(move st: bsqlite.Statement, mut db: bsqlite.Database) needs { std.sys.Fs } {
     let _ = end_stmt(bsqlite.Statement.cancel(move st, mut db))
 }

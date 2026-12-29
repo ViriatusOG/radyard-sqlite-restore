@@ -131,6 +131,7 @@ pub layer Open(path: str, options: OpenOptions): sql.Db, Sqlite needs { std.sys.
     fn changes() -> i64 fails { sql.Error } { pool_changes(pool)? }
     fn wal_checkpoint_mode(mode: CheckpointMode) -> CheckpointStatus fails { sql.Error } { pool_wal_checkpoint(pool, mode)? }
     fn export_bytes() -> Vec<u8> fails { sql.Error } { pool_export_bytes(pool)? }
+    fn restore_bytes(image: Vec<u8>) fails { sql.Error } { pool_restore_bytes(pool, image.view_of())? }
 }
 
 /// Fresh isolated in-memory SQLite database with `foreign_keys = ON`, `busy_ms = 5000`, and default

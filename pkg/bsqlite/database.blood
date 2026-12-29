@@ -167,6 +167,76 @@ pub fn Database.close(move db: Database) needs { std.sys.Fs } {
     close_database_with(move db, .Checkpoint)
 }
 
+priv fn remove_restore_sidecar(path: str) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.remove(path) catch {
+        e => {
+            if !(e.kind is .NotFound) { fail Error.Busy }
+        },
+    }
+}
+
+/// Restore a standalone image into a named database by atomically replacing its file and
+/// reopening a file-backed writer. The input database is consumed. Private memory volumes and
+/// active transactions are rejected; stale sidecars that cannot be removed produce `Error.Busy`.
+/// The exported image is normalized before it is written, so this never raw-copies a live WAL
+/// main file. A failed reopen makes a best-effort attempt to restore the previous image.
+pub fn Database.restore_bytes(move db: Database, image: [u8]) -> Database needs { std.sys.Fs } fails { Error } {
+    if db.session.pager.lease.scope is .PrivateVolume {
+        Database.close(move db)
+        fail Error.Unsupported
+    }
+    if db.is_in_transaction() {
+        Database.close(move db)
+        fail Error.Transaction
+    }
+    if db.is_poisoned() {
+        Database.close(move db)
+        fail Error.Io
+    }
+    let path = db.session.pager.files.path.clone();
+    if path.len == 0 || path == ":memory:" {
+        Database.close(move db)
+        fail Error.Unsupported
+    }
+    let validation = match (try Database.open_memory(image, .Exclusive)) {
+        .Ok(v) => move v,
+        .Err(e) => {
+            Database.close(move db)
+            fail e
+        },
+    };
+    Database.close(move validation);
+    let previous = match (try db.export_bytes()) {
+        .Ok(v) => move v,
+        .Err(e) => {
+            Database.close(move db)
+            fail e
+        },
+    };
+    Database.close(move db);
+    remove_restore_sidecar("${path}-wal")?;
+    remove_restore_sidecar("${path}-shm")?;
+    remove_restore_sidecar("${path}-journal")?;
+    match (try std.sys.Fs.write_durable(path, image, .Stable)) {
+        .Ok(_) => (),
+        .Err(e) => {
+            let _ = e;
+            let reopened = Database.open_rw(path)?;
+            Database.close(move reopened);
+            fail Error.Io
+        },
+    }
+    match (try Database.open_rw(path)) {
+        .Ok(v) => move v,
+        .Err(e) => {
+            std.sys.Fs.write_durable(path, previous.view_of(), .Stable) catch {
+                _ => fail e
+            };
+            fail e
+        },
+    }
+}
+
 /// Keep the index map in step with the pager's pin: drop a view of any other
 /// file, and offer each newly pinned index file one map.
 priv fn sync_shm_map(mut db: Database) needs { std.sys.Fs } {

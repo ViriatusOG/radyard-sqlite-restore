@@ -1,0 +1,134 @@
+namespace sql.sqlite
+
+priv fn restore_err_of<T>(r: Result<T, sql.Error>) -> Option<sql.Error> {
+    match r {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+priv shareable service RestoreFailControl {
+    fn arm();
+    fn fail_next() -> bool;
+}
+
+priv layer RestoreFailControlLive: RestoreFailControl {
+    let state: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(false)
+    fn arm() {
+        std.sync.Shared.with_mutex<bool, ()>(state, |mut fail: bool| { fail = true })
+    }
+    fn fail_next() -> bool {
+        std.sync.Shared.with_mutex<bool, bool>(state, |mut fail: bool| -> bool {
+            let current = fail
+            fail = false
+            current
+        })
+    }
+}
+
+priv layer RestoreFailFs: std.sys.Fs needs { std.sys.Fs, RestoreFailControl } {
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        if RestoreFailControl.fail_next() {
+            fail std.sys.io(std.sys.IoKind.Denied, from.display_safe())
+        }
+        provide { std.sys.SystemFs } { std.sys.Fs.rename_os(from, to)? }
+    }
+    ..
+}
+
+test "Sqlite.restore_bytes restores a WAL image into the active pool" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("blood-sqlite-restore")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let db_path = std.path.join(root, "active.db")
+        provide { std.sys.Clock.Fixed, sql.sqlite.Open(db_path, readers: 0u64, busy_ms: 0u64) } {
+            sql.exec_script("CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT NOT NULL)")?
+            let _ = sql.exec("INSERT INTO items(name) VALUES ('saved')", [])?
+            assert sql.sqlite.Sqlite.pragma_str("journal_mode")? == "wal"
+            let image = sql.sqlite.Sqlite.export_bytes()?
+            let _ = sql.exec("INSERT INTO items(name) VALUES ('mutated')", [])?
+            sql.sqlite.Sqlite.restore_bytes(image)?
+            assert sql.scalar<i64>("SELECT count(*) FROM items", [])? == 1i64
+            assert sql.sqlite.Sqlite.pragma_str("journal_mode")? == "wal"
+        }
+        provide { std.sys.Clock.Fixed, sql.sqlite.Open(db_path, .{}) } {
+            assert sql.scalar<i64>("SELECT count(*) FROM items", [])? == 1i64
+        }
+    }
+}
+
+test "Sqlite.restore_bytes rejects an active transaction without changing data" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("blood-sqlite-restore-tx")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let db_path = std.path.join(root, "active.db")
+        provide { std.sys.Clock.Fixed, sql.sqlite.Open(db_path, readers: 0u64, busy_ms: 0u64) } {
+            sql.exec_script("CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT NOT NULL)")?
+            let _ = sql.exec("INSERT INTO items(name) VALUES ('saved')", [])?
+            let image = sql.sqlite.Sqlite.export_bytes()?
+            sql.tx_write() { mut tx =>
+                let _ = tx.exec(sql"INSERT INTO items(name) VALUES ('in-flight')")?
+                assert restore_err_of(try sql.sqlite.Sqlite.restore_bytes(image.clone())) == .Some(sql.Error.Transaction)
+            }?
+            assert sql.scalar<i64>("SELECT count(*) FROM items", [])? == 2i64
+        }
+    }
+}
+
+test "Sqlite.restore_bytes rejects configured WAL readers" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("blood-sqlite-restore-reader")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let db_path = std.path.join(root, "active.db")
+        provide { std.sys.Clock.Fixed, sql.sqlite.Open(db_path, readers: 1u64, busy_ms: 0u64) } {
+            sql.exec_script("CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT NOT NULL)")?
+            let _ = sql.exec("INSERT INTO items(name) VALUES ('saved')", [])?
+            let image = sql.sqlite.Sqlite.export_bytes()?
+            assert restore_err_of(try sql.sqlite.Sqlite.restore_bytes(image)) == .Some(sql.Error.Busy)
+            assert sql.scalar<i64>("SELECT count(*) FROM items", [])? == 1i64
+        }
+    }
+}
+
+test "Sqlite.restore_bytes rejects a corrupt image without changing data" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("blood-sqlite-restore-corrupt")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let db_path = std.path.join(root, "active.db")
+        provide { std.sys.Clock.Fixed, sql.sqlite.Open(db_path, readers: 0u64, busy_ms: 0u64) } {
+            sql.exec_script("CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT NOT NULL)")?
+            let _ = sql.exec("INSERT INTO items(name) VALUES ('saved')", [])?
+            let bad: Vec<u8> = [];
+            bad.push(1u8)
+            assert restore_err_of(try sql.sqlite.Sqlite.restore_bytes(bad)) == .Some(sql.Error.Internal)
+            assert sql.scalar<i64>("SELECT count(*) FROM items", [])? == 1i64
+        }
+    }
+}
+
+test "Sqlite.restore_bytes preserves the previous database when atomic replacement fails" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("blood-sqlite-restore-atomic")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let db_path = std.path.join(root, "active.db")
+        provide {
+            RestoreFailControlLive,
+            RestoreFailFs,
+            std.sys.Clock.Fixed,
+            sql.sqlite.Open(db_path, readers: 0u64, busy_ms: 0u64),
+        } {
+            sql.exec_script("CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT NOT NULL)")?
+            let _ = sql.exec("INSERT INTO items(name) VALUES ('saved')", [])?
+            let image = sql.sqlite.Sqlite.export_bytes()?
+            let _ = sql.exec("INSERT INTO items(name) VALUES ('mutated')", [])?
+            RestoreFailControl.arm()
+            assert restore_err_of(try sql.sqlite.Sqlite.restore_bytes(image)) == .Some(sql.Error.Connection)
+            assert sql.scalar<i64>("SELECT count(*) FROM items", [])? == 2i64
+        }
+    }
+}
